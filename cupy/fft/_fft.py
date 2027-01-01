@@ -17,6 +17,7 @@ _reduce = functools.reduce
 _prod = cupy._core.internal.prod
 _is_cuda_python_build = driver._is_cuda_python()
 _try_use_nvmath = None
+_INT32_MAX = (1 << 31) - 1
 
 
 def _use_nvmath():
@@ -114,6 +115,201 @@ def _convert_fft_type(dtype, value_type):
         raise ValueError
 
 
+def _get_xt_plan_dtypes(fft_type):
+    cufft = cupy.cuda.cufft  # lazy import
+    if fft_type == cufft.CUFFT_C2C:
+        t = np.dtype(np.complex64)
+        return t, t, t
+    elif fft_type == cufft.CUFFT_R2C:
+        it = np.dtype(np.float32)
+        ot = np.dtype(np.complex64)
+        return it, ot, ot
+    elif fft_type == cufft.CUFFT_C2R:
+        it = np.dtype(np.complex64)
+        ot = np.dtype(np.float32)
+        return it, ot, it
+    elif fft_type == cufft.CUFFT_Z2Z:
+        t = np.dtype(np.complex128)
+        return t, t, t
+    elif fft_type == cufft.CUFFT_D2Z:
+        it = np.dtype(np.float64)
+        ot = np.dtype(np.complex128)
+        return it, ot, ot
+    elif fft_type == cufft.CUFFT_Z2D:
+        it = np.dtype(np.complex128)
+        ot = np.dtype(np.float64)
+        return it, ot, it
+    else:
+        raise ValueError(f'Unsupported cuFFT type: {fft_type}')
+
+
+def _get_xt_plan_cuda_dtypes(fft_type):
+    from cupy._core._dtype import to_cuda_dtype
+
+    idtype, odtype, edtype = _get_xt_plan_dtypes(fft_type)
+    return (
+        to_cuda_dtype(idtype, True),
+        to_cuda_dtype(odtype, True),
+        to_cuda_dtype(edtype, True),
+    )
+
+
+def _use_xt_plan_1d(n, out_size, batch, devices):
+    if cupy.cuda.runtime.is_hip or devices:
+        return False
+    n = int(n)
+    out_size = int(out_size)
+    batch = int(batch)
+    return (n > _INT32_MAX or out_size > _INT32_MAX
+            or batch > _INT32_MAX or n * batch > _INT32_MAX
+            or out_size * batch > _INT32_MAX)
+
+
+def _get_xt_plan_1d_args(n, out_size, fft_type, batch):
+    cufft = cupy.cuda.cufft  # lazy import
+    n = int(n)
+    out_size = int(out_size)
+    batch = int(batch)
+    idtype, odtype, edtype = _get_xt_plan_dtypes(fft_type)
+    if fft_type in (cufft.CUFFT_R2C, cufft.CUFFT_D2Z):
+        last_size = n // 2 + 1
+    elif fft_type in (cufft.CUFFT_C2R, cufft.CUFFT_Z2D):
+        last_size = out_size
+    else:  # C2C / Z2Z
+        last_size = None
+    onembed = (out_size if last_size is None else last_size,)
+    odist = onembed[0]
+    inembed = (n,)
+    idist = n
+    return (
+        (out_size,), inembed, 1, idist, idtype,
+        onembed, 1, odist, odtype, batch, edtype,
+        'C', -1, last_size,
+    )
+
+
+def _get_xt_plan_1d_key(n, out_size, fft_type, batch):
+    args = _get_xt_plan_1d_args(n, out_size, fft_type, batch)
+    itype, otype, etype = _get_xt_plan_cuda_dtypes(fft_type)
+    return (
+        args[0], args[1], args[2], args[3],
+        args[5], args[6], args[7], itype, otype, etype, batch,
+    )
+
+
+def _use_xt_plan_nd(plan_args):
+    if cupy.cuda.runtime.is_hip:
+        return False
+    (plan_dimensions, inembed, istride, idist,
+     onembed, ostride, odist, _, nbatch) = plan_args
+    istride = int(istride)
+    idist = int(idist)
+    ostride = int(ostride)
+    odist = int(odist)
+    nbatch = int(nbatch)
+    if (istride > _INT32_MAX or idist > _INT32_MAX
+            or ostride > _INT32_MAX or odist > _INT32_MAX
+            or nbatch > _INT32_MAX):
+        return True
+    if any(int(d) > _INT32_MAX for d in plan_dimensions):
+        return True
+    if inembed is not None and any(int(d) > _INT32_MAX for d in inembed):
+        return True
+    if onembed is not None and any(int(d) > _INT32_MAX for d in onembed):
+        return True
+    if int(_prod(plan_dimensions)) * nbatch > _INT32_MAX:
+        return True
+    if inembed is not None and int(_prod(inembed)) * nbatch > _INT32_MAX:
+        return True
+    if onembed is not None and int(_prod(onembed)) * nbatch > _INT32_MAX:
+        return True
+    return False
+
+
+def _get_xt_plan_nd_args(plan_args, order, last_axis, out_size):
+    (plan_dimensions, inembed, istride, idist,
+     onembed, ostride, odist, fft_type, nbatch) = plan_args
+    idtype, odtype, edtype = _get_xt_plan_dtypes(fft_type)
+    return (
+        plan_dimensions, inembed, istride, idist, idtype,
+        onembed, ostride, odist, odtype, nbatch, edtype,
+        order, last_axis, out_size,
+    )
+
+
+def _get_xt_plan_nd_key(plan_args):
+    (plan_dimensions, inembed, istride, idist,
+     onembed, ostride, odist, fft_type, nbatch) = plan_args
+    itype, otype, etype = _get_xt_plan_cuda_dtypes(fft_type)
+    return (
+        plan_dimensions,
+        None if inembed is None else tuple(inembed),
+        istride,
+        idist,
+        None if onembed is None else tuple(onembed),
+        ostride,
+        odist,
+        itype,
+        otype,
+        etype,
+        nbatch,
+    )
+
+
+def _get_cufft_plan_1d(
+        n, out_size, fft_type, batch, devices=None, to_cache=True):
+    cufft = cupy.cuda.cufft  # lazy import
+    use_xt = _use_xt_plan_1d(n, out_size, batch, devices)
+    mgr = config.get_current_callback_manager()
+    if mgr is not None and use_xt:
+        raise NotImplementedError(
+            'cuFFT callbacks are not supported for large FFTs '
+            '(>= 2^31 elements)')
+    if use_xt:
+        keys = ('XtPlan1d', n, out_size, fft_type, batch, devices)
+    else:
+        keys = (out_size, fft_type, batch, devices)
+    if mgr is not None:
+        # to avoid a weird segfault, we generate and cache distinct plans
+        # for every possible (load_data, store_data) pairs; the plans are
+        # still generated from the same external Python module
+        load_data = mgr.cb_load_data
+        store_data = mgr.cb_store_data
+        keys += (mgr.cb_load, mgr.cb_store,
+                 0 if load_data is None else load_data.ptr,
+                 0 if store_data is None else store_data.ptr)
+    # Give each stream its own plan (cupy/cupy#8079). The stream matches
+    # by its ptr, and keeping it in the key stops a new stream from
+    # reusing its address while the plan is cached.
+    cache_key = keys + (stream.get_current_stream(),)
+    cache = get_plan_cache()
+    cached_plan = cache.get(cache_key)
+    if cached_plan is not None:
+        return cached_plan
+
+    if mgr is None:
+        if use_xt:
+            xt_args = _get_xt_plan_1d_args(n, out_size, fft_type, batch)
+            plan = cufft.XtPlanNd._create(*xt_args)
+        else:
+            plan = cufft.Plan1d._create(
+                out_size, fft_type, batch, devices=devices)
+    else:  # has callback
+        # TODO(leofang): support multi-GPU callback (devices is ignored)
+        if devices:
+            raise NotImplementedError('multi-GPU cuFFT callbacks are not '
+                                      'yet supported')
+        if mgr.identity == "legacy":
+            plan = mgr.create_plan(('Plan1d', keys[:-5]))
+            mgr.set_callbacks(plan)
+        else:  # identity = "jit"
+            plan = mgr.set_callbacks(fft_type)
+            plan = mgr.create_plan(plan, ('Plan1d', keys[:-5]))
+    if to_cache:
+        cache[cache_key] = plan
+    return plan
+
+
 def _align_real_input(
         a: cupy.ndarray, value_type: str, order: str = 'C') -> cupy.ndarray:
     # cuFFT rejects a real input that is not aligned like its complex output
@@ -183,58 +379,56 @@ def _exec_fft(a, direction, value_type, norm, axis, overwrite_x,
                                ' or as an argument.')
 
     if plan is None:
-        devices = config.devices
-        keys = (out_size, fft_type, batch, devices)
-        mgr = config.get_current_callback_manager()
-        if mgr is not None:
-            # to avoid a weird segfault, we generate and cache distinct plans
-            # for every possible (load_data, store_data) pairs; the plans are
-            # still generated from the same external Python module
-            load_data = mgr.cb_load_data
-            store_data = mgr.cb_store_data
-            keys += (mgr.cb_load, mgr.cb_store,
-                     0 if load_data is None else load_data.ptr,
-                     0 if store_data is None else store_data.ptr)
-        # Give each stream its own plan (cupy/cupy#8079). The stream matches
-        # by its ptr, and keeping it in the key stops a new stream from
-        # reusing its address while the plan is cached.
-        cache_key = keys + (stream.get_current_stream(),)
-        cache = get_plan_cache()
-        cached_plan = cache.get(cache_key)
-        if cached_plan is not None:
-            plan = cached_plan
-        elif mgr is None:
-            plan = cufft.Plan1d._create(
-                out_size, fft_type, batch, devices=devices)
-            cache[cache_key] = plan
-        else:  # has callback
-            # TODO(leofang): support multi-GPU callback (devices is ignored)
-            if devices:
-                raise NotImplementedError('multi-GPU cuFFT callbacks are not '
-                                          'yet supported')
-            if mgr.identity == "legacy":
-                plan = mgr.create_plan(('Plan1d', keys[:-5]))
-                mgr.set_callbacks(plan)
-            else:  # identity = "jit"
-                plan = mgr.set_callbacks(fft_type)
-                plan = mgr.create_plan(plan, ('Plan1d', keys[:-5]))
-            cache[cache_key] = plan
+        plan = _get_cufft_plan_1d(
+            n, out_size, fft_type, batch, devices=config.devices)
     else:
         # check plan validity
-        if not isinstance(plan, cufft.Plan1d):
-            raise ValueError('expected plan to have type cufft.Plan1d')
-        if fft_type != plan.fft_type:
-            raise ValueError('cuFFT plan dtype mismatch.')
-        if out_size != plan.nx:
-            raise ValueError('Target array size does not match the plan.',
-                             out_size, plan.nx)
-        if batch != plan.batch:
-            raise ValueError('Batch size does not match the plan.')
-        if config.use_multi_gpus != (plan.gpus is not None):
-            raise ValueError('Unclear if multiple GPUs are to be used or not.')
+        if isinstance(plan, cufft.Plan1d):
+            if fft_type != plan.fft_type:
+                raise ValueError('cuFFT plan dtype mismatch.')
+            if out_size != plan.nx:
+                raise ValueError(
+                    'Target array size does not match the plan.',
+                    out_size, plan.nx)
+            if batch != plan.batch:
+                raise ValueError('Batch size does not match the plan.')
+            if config.use_multi_gpus != (plan.gpus is not None):
+                raise ValueError(
+                    'Unclear if multiple GPUs are to be used or not.')
+        elif isinstance(plan, cufft.XtPlanNd):
+            if config.get_current_callback_manager() is not None:
+                raise NotImplementedError(
+                    'cuFFT callbacks are not supported for large FFTs '
+                    '(>= 2^31 elements)')
+            if len(plan.shape) != 1:
+                raise ValueError('expected 1-D plan')
+            expected_key = _get_xt_plan_1d_key(n, out_size, fft_type, batch)
+            if expected_key != plan._plan_key:
+                raise ValueError(
+                    'The cuFFT plan and a.shape do not match the requested '
+                    'FFT backend layout.')
+            if config.use_multi_gpus != (plan.gpus is not None):
+                raise ValueError(
+                    'Unclear if multiple GPUs are to be used or not.')
+        else:
+            raise ValueError(
+                'expected plan to have type cufft.Plan1d or cufft.XtPlanNd')
 
     if overwrite_x and value_type == 'C2C':
         out = a
+    elif isinstance(plan, cufft.XtPlanNd):
+        if fft_type in (cufft.CUFFT_R2C, cufft.CUFFT_D2Z):
+            xt_out_size = n // 2 + 1
+        elif fft_type in (cufft.CUFFT_C2R, cufft.CUFFT_Z2D):
+            xt_out_size = out_size
+        else:
+            xt_out_size = None
+        if out is not None:
+            cufft._check_output_array(a, out, fft_type, -1, xt_out_size)
+        else:
+            shape, dtype = cufft._get_output_shape_and_dtype(
+                a, fft_type, -1, xt_out_size)
+            out = cupy.empty(shape, dtype)
     elif out is not None:
         # verify that out has the expected shape and dtype
         plan.check_output_array(a, out)
@@ -299,14 +493,23 @@ def _fft(a, s, axes, norm, direction, value_type='C2C', overwrite_x=False,
     if value_type == 'C2C':
         a = _fft_c2c(a, direction, norm, axes, overwrite_x, plan=plan)
     elif value_type == 'R2C':
-        a = _exec_fft(a, direction, value_type, norm, axes[-1], overwrite_x)
+        if plan is not None and len(axes) > 1:
+            raise ValueError(
+                'A single 1-D plan cannot be used for a multi-axis real '
+                'transform.')
+        a = _exec_fft(a, direction, value_type, norm, axes[-1], overwrite_x,
+                      plan=plan)
         a = _fft_c2c(a, direction, norm, axes[:-1], overwrite_x)
     else:  # C2R
+        if plan is not None and len(axes) > 1:
+            raise ValueError(
+                'A single 1-D plan cannot be used for a multi-axis real '
+                'transform.')
         a = _fft_c2c(a, direction, norm, axes[:-1], overwrite_x)
         # _cook_shape tells us input shape only, and no output shape
         out_size = _get_fftn_out_size(a.shape, s, axes[-1], value_type)
         a = _exec_fft(a, direction, value_type, norm, axes[-1], overwrite_x,
-                      out_size)
+                      out_size, plan=plan)
 
     return a
 
@@ -510,9 +713,31 @@ def _get_cufft_plan_nd(
     plan_args = _get_cufft_plan_nd_args(
         shape, fft_type, axes=axes, order=order, out_size=out_size)
 
+    use_xt = _use_xt_plan_nd(plan_args)
+    mgr = config.get_current_callback_manager()
+    if mgr is not None and use_xt:
+        raise NotImplementedError(
+            'cuFFT callbacks are not supported for large FFTs '
+            '(>= 2^31 elements)')
+
     # The cache identifies the backend plan plus any state bound to its handle.
     cache_key = plan_args
-    mgr = config.get_current_callback_manager()
+    last_axis = -1
+    if use_xt:
+        if axes is None:
+            last_axis = len(shape) - 1
+        else:
+            if fft_type in (cufft.CUFFT_C2C, cufft.CUFFT_Z2Z):
+                value_type = 'C2C'
+            elif fft_type in (cufft.CUFFT_C2R, cufft.CUFFT_Z2D):
+                value_type = 'C2R'
+            else:
+                value_type = 'R2C'
+            _, fft_axes = _prep_fftn_axes(
+                len(shape), s=None, axes=axes, value_type=value_type)
+            last_axis = fft_axes[-1]
+        if fft_type not in (cufft.CUFFT_C2C, cufft.CUFFT_Z2Z):
+            cache_key += (last_axis,)
     if mgr is not None:
         # to avoid a weird segfault, we generate and cache distinct plans
         # for every possible (load_data, store_data) pairs; the plans are
@@ -531,7 +756,12 @@ def _get_cufft_plan_nd(
     if cached_plan is not None:
         plan = cached_plan
     elif mgr is None:
-        plan = cufft.PlanNd._create(*plan_args)
+        if use_xt:
+            xt_args = _get_xt_plan_nd_args(
+                plan_args, order, last_axis, out_size)
+            plan = cufft.XtPlanNd._create(*xt_args)
+        else:
+            plan = cufft.PlanNd._create(*plan_args)
         if to_cache:
             cache[cache_key] = plan
     else:  # has callback
@@ -597,10 +827,18 @@ def _exec_fftn(a, direction, value_type, norm, axes, overwrite_x,
         plan = _get_cufft_plan_nd(a.shape, fft_type, axes=axes, order=order,
                                   out_size=out_size)
     else:
-        if not isinstance(plan, cufft.PlanNd):
-            raise ValueError('expected plan to have type cufft.PlanNd')
+        if not isinstance(plan, (cufft.PlanNd, cufft.XtPlanNd)):
+            raise ValueError(
+                'expected plan to have type cufft.PlanNd or cufft.XtPlanNd')
+        if (isinstance(plan, cufft.XtPlanNd)
+                and config.get_current_callback_manager() is not None):
+            raise NotImplementedError(
+                'cuFFT callbacks are not supported for large FFTs '
+                '(>= 2^31 elements)')
         expected_plan_key = _get_cufft_plan_nd_args(
             a.shape, fft_type, axes=axes, order=order, out_size=out_size)
+        if isinstance(plan, cufft.XtPlanNd):
+            expected_plan_key = _get_xt_plan_nd_key(expected_plan_key)
         if expected_plan_key != plan._plan_key:
             raise ValueError(
                 'The cuFFT plan and a.shape do not match the requested FFT '
@@ -694,9 +932,10 @@ def _default_fft_func(a, s=None, axes=None, plan=None, value_type='C2C'):
             raise RuntimeError('Use the cuFFT plan either as a context manager'
                                ' or as an argument.')
 
-    if isinstance(plan, cufft.PlanNd):  # a shortcut for using _fftn
+    if (isinstance(plan, cufft.PlanNd) or
+            (isinstance(plan, cufft.XtPlanNd) and len(plan.shape) > 1)):
         return _fftn
-    elif (isinstance(plan, cufft.Plan1d) or
+    elif (isinstance(plan, (cufft.Plan1d, cufft.XtPlanNd)) or
           a.ndim == 1 or not config._enable_nd_planning.get()):
         return _fft
 

@@ -1083,6 +1083,33 @@ cdef class XtPlanNd:
                  long long int batch, edtype, *,
                  str order, int last_axis, last_size,
                  intptr_t prealloc_plan=0):
+        self._init(shape, inembed, istride, idist, idtype,
+                   onembed, ostride, odist, odtype, batch, edtype,
+                   order, last_axis, last_size, prealloc_plan)
+
+    @staticmethod
+    def _create(object shape,
+                object inembed, long long int istride, long long int idist,
+                idtype,
+                object onembed, long long int ostride, long long int odist,
+                odtype,
+                long long int batch, edtype,
+                str order='C', int last_axis=-1, last_size=None, *,
+                intptr_t prealloc_plan=0):
+        cdef XtPlanNd plan = XtPlanNd.__new__(XtPlanNd)
+        plan._init(shape, inembed, istride, idist, idtype,
+                   onembed, ostride, odist, odtype, batch, edtype,
+                   order, last_axis, last_size, prealloc_plan)
+        return plan
+
+    cdef _init(self, object shape,
+               object inembed, long long int istride, long long int idist,
+               idtype,
+               object onembed, long long int ostride, long long int odist,
+               odtype,
+               long long int batch, edtype,
+               str order, int last_axis, last_size,
+               intptr_t prealloc_plan):
         # Note: we don't pass in fft_type here because it's redundant and
         # does not cover exotic types like complex32 or bf16
 
@@ -1171,6 +1198,20 @@ cdef class XtPlanNd:
         self.itype = itype
         self.otype = otype
         self.etype = etype
+        self.batch = batch
+        self._plan_key = (
+            self.shape,
+            None if inembed is None else tuple(inembed),
+            istride,
+            idist,
+            None if onembed is None else tuple(onembed),
+            ostride,
+            odist,
+            itype,
+            otype,
+            etype,
+            batch,
+        )
         self.work_area = work_area
         self.order = order  # either 'C' or 'F'
         self.last_axis = last_axis  # ignored for C2C
@@ -1267,6 +1308,20 @@ cdef class XtPlanNd:
     def get_output_array(self, a, order='C'):
         shape, dtype = self._output_dtype_and_shape(a)
         return cupy.empty(shape, dtype, order=order)
+
+    def check_output_array(self, a, out):
+        """Verify shape, dtype, and contiguity of the output array."""
+        shape, dtype = self._output_dtype_and_shape(a)
+        if out.shape != shape:
+            raise ValueError(
+                ('out must have shape {}.').format(shape))
+        if out.dtype != dtype:
+            raise ValueError(
+                'out dtype mismatch: found {}, expected {}'.format(
+                    out.dtype, dtype))
+        if not ((out.flags.f_contiguous == a.flags.f_contiguous) and
+                (out.flags.c_contiguous == a.flags.c_contiguous)):
+            raise ValueError('output contiguity mismatch')
 
 
 cpdef execC2C(intptr_t plan, intptr_t idata, intptr_t odata, int direction):

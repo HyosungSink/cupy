@@ -1486,3 +1486,446 @@ class TestNvmathAccelerator:
             cupy.fft.fft(a)
         assert cache.get_curr_size() == 1
         assert isinstance(next(iter(cache))[1].plan, cupy.cuda.cufft.Plan1d)
+
+
+@pytest.mark.skipif(
+    cupy.cuda.runtime.is_hip, reason='XtPlanNd is not supported on HIP')
+class TestXtPlanDispatch:
+
+    def test_use_xt_plan_thresholds(self):
+        from cupy.cuda import cufft
+        from cupy.fft._fft import _use_xt_plan_1d, _use_xt_plan_nd
+
+        int32_max = (1 << 31) - 1
+        assert not _use_xt_plan_1d(int32_max, int32_max, 1, None)
+        assert _use_xt_plan_1d(1 << 31, 1 << 31, 1, None)
+        assert _use_xt_plan_1d(2, 2, 1 << 30, None)
+        assert _use_xt_plan_1d(1 << 30, 1 << 30, 2, None)
+        assert _use_xt_plan_1d(1 << 30, 1 << 31, 1, None)
+        assert not _use_xt_plan_1d(1 << 31, 1 << 31, 1, (0, 1))
+
+        assert not _use_xt_plan_nd(
+            ((2, 16), (2, 16), 1, 1, (2, 16), 1, 1, cufft.CUFFT_C2C, 1))
+        assert _use_xt_plan_nd(
+            ((2, 1 << 30), (2, 1 << 30), 1, 1,
+             (2, 1 << 30), 1, 1, cufft.CUFFT_C2C, 1))
+        assert _use_xt_plan_nd(
+            ((2, 16), (2, 16), 1, 1 << 31,
+             (2, 16), 1, 1 << 31, cufft.CUFFT_C2C, 2))
+        assert _use_xt_plan_nd(
+            ((2, 16), (2, 16), 1, 32,
+             (2, 16), 1, 32, cufft.CUFFT_C2C, 1 << 31))
+        # NumPy 2 scalar promotion must not overflow in 32-bit products
+        assert _use_xt_plan_1d(32769, np.int32(65536), 32768, None)
+        assert _use_xt_plan_1d(
+            np.int32(65536), np.int32(65536), np.int32(32768), None)
+        assert _use_xt_plan_nd(
+            ((np.int32(65536), 1), (np.int32(65536), 1), 1, 1,
+             (np.int32(65536), 1), 1, 1, cufft.CUFFT_C2C, np.int32(32768)))
+
+    @pytest.mark.thread_unsafe(reason='mutates plan cache & monkeypatches')
+    def test_xt_plan_small_mocked_dispatch(self, monkeypatch):
+        from cupy.cuda import cufft
+        from cupy.fft import _fft as fft_mod
+        from cupyx.scipy import fft as sp_fft
+        from cupyx.scipy import fftpack
+
+        cache = config.get_plan_cache()
+        cache.clear()
+        monkeypatch.setattr(fft_mod, '_use_xt_plan_1d',
+                            lambda n, out_size, batch, devices: not devices)
+        monkeypatch.setattr(fft_mod, '_use_xt_plan_nd',
+                            lambda plan_args: True)
+
+        try:
+            with use_nvmath_accelerator(False):
+                x1 = testing.shaped_random((4, 16), cupy, cupy.float32)
+                x1_np = cupy.asnumpy(x1)
+                for fn_name in ('fft', 'ifft', 'rfft'):
+                    res = getattr(cupy.fft, fn_name)(x1)
+                    exp = getattr(np.fft, fn_name)(x1_np)
+                    testing.assert_allclose(res, exp, rtol=1e-4, atol=1e-5)
+                    assert isinstance(
+                        next(iter(cache))[1].plan, cufft.XtPlanNd)
+
+                r = cupy.fft.rfft(x1)
+                inv = cupy.fft.irfft(r)
+                testing.assert_allclose(inv, x1_np, rtol=1e-4, atol=1e-5)
+                assert isinstance(next(iter(cache))[1].plan, cufft.XtPlanNd)
+
+                x2 = testing.shaped_random((2, 4, 8), cupy, cupy.complex64)
+                x2_np = cupy.asnumpy(x2)
+                res_nd = cupy.fft.fftn(x2, axes=(1, 2))
+                testing.assert_allclose(
+                    res_nd, np.fft.fftn(x2_np, axes=(1, 2)),
+                    rtol=1e-4, atol=1e-5)
+                assert isinstance(next(iter(cache))[1].plan, cufft.XtPlanNd)
+
+                x2_f = cupy.asfortranarray(x2)
+                res_f = cupy.fft.fftn(x2_f)
+                assert res_f.flags.f_contiguous
+                testing.assert_allclose(
+                    res_f, np.fft.fftn(x2_np), rtol=1e-4, atol=1e-5)
+
+                p1 = fftpack.get_fft_plan(x1, axes=-1, value_type='R2C')
+                assert isinstance(p1, cufft.XtPlanNd)
+                with p1:
+                    testing.assert_allclose(
+                        cupy.fft.rfft(x1), np.fft.rfft(x1_np),
+                        rtol=1e-4, atol=1e-5)
+                testing.assert_allclose(
+                    sp_fft.rfft(x1, plan=p1), np.fft.rfft(x1_np),
+                    rtol=1e-4, atol=1e-5)
+
+                p2 = fftpack.get_fft_plan(x2, axes=(1, 2))
+                assert isinstance(p2, cufft.XtPlanNd)
+                with p2:
+                    testing.assert_allclose(
+                        cupy.fft.fftn(x2, axes=(1, 2)),
+                        np.fft.fftn(x2_np, axes=(1, 2)),
+                        rtol=1e-4, atol=1e-5)
+
+                wrong = testing.shaped_random((2, 4, 10), cupy, cupy.complex64)
+                with pytest.raises(ValueError):
+                    with p2:
+                        cupy.fft.fftn(wrong, axes=(1, 2))
+                with pytest.raises(ValueError):
+                    sp_fft.fft(wrong, plan=p2)
+
+                # Symmetric C->F cache hit parity with PlanNd
+                xc = testing.shaped_random(
+                    (8, 8), cupy, cupy.complex64, order='C')
+                xf = cupy.asfortranarray(xc)
+                cupy.fft.fftn(xc)
+                pf = fftpack.get_fft_plan(xf)
+                assert isinstance(pf, cufft.XtPlanNd)
+                pf.check_output_array(xf, xf)
+                with pytest.raises(ValueError, match='contiguity'):
+                    pf.check_output_array(xf, xc)
+
+                # Explicit real-transform plans (R2C & C2R) are forwarded and
+                # validated rather than ignored.
+                p_bad = fftpack.get_fft_plan(x1, axes=-1, value_type='C2C')
+                with pytest.raises(ValueError):
+                    sp_fft.rfft(x1, plan=p_bad)
+                p_inv = fftpack.get_fft_plan(
+                    r, axes=-1, shape=(16,), value_type='C2R')
+                assert isinstance(p_inv, cufft.XtPlanNd)
+                testing.assert_allclose(
+                    sp_fft.irfft(r, plan=p_inv), x1_np, rtol=1e-4, atol=1e-5)
+                with pytest.raises(ValueError):
+                    sp_fft.irfft(r, plan=p_bad)
+                with pytest.raises(ValueError):
+                    sp_fft.rfftn(x2.real, axes=(0, 2), plan=p1)
+
+                # 1-D R2C cache reuse across different batch dims does not
+                # allocate an undersized buffer from stale last_axis metadata.
+                xr_a = testing.shaped_random((64, 8), cupy, cupy.float32)
+                xr_b = testing.shaped_random((1, 64, 8), cupy, cupy.float32)
+                out_a = cupy.fft.rfft(xr_a)
+                out_b = cupy.fft.rfft(xr_b)
+                assert out_a.shape == (64, 5)
+                assert out_b.shape == (1, 64, 5)
+                testing.assert_allclose(
+                    out_b, np.fft.rfft(cupy.asnumpy(xr_b)),
+                    rtol=1e-4, atol=1e-5)
+
+                # N-D R2C logical batch-shape reuse preserves current last_axis
+                # for get_output_array().
+                xn_a = testing.shaped_random((2, 16, 8), cupy, cupy.float32)
+                xn_b = testing.shaped_random((1, 2, 16, 8), cupy, cupy.float32)
+                out_na = cupy.fft.rfftn(xn_a, axes=(1, 2))
+                assert out_na.shape == (2, 16, 5)
+                pn_b = fftpack.get_fft_plan(
+                    xn_b, axes=(2, 3), value_type='R2C')
+                assert isinstance(pn_b, cufft.XtPlanNd)
+                assert pn_b.get_output_array(xn_b).shape == (1, 2, 16, 5)
+                out_nb = cupy.fft.rfftn(xn_b, axes=(2, 3))
+                assert out_nb.shape == (1, 2, 16, 5)
+                testing.assert_allclose(
+                    out_nb, np.fft.rfftn(cupy.asnumpy(xn_b), axes=(2, 3)),
+                    rtol=1e-4, atol=1e-5)
+
+                # float64 / complex128, odd-length C2R, non-unit strides,
+                # batched F-order C2C, and get_fft_plan(..., shape=(n,))
+                xd = testing.shaped_random((4, 15), cupy, cupy.float64)
+                xd_np = cupy.asnumpy(xd)
+                rd = cupy.fft.rfft(xd)
+                testing.assert_allclose(
+                    rd, np.fft.rfft(xd_np), rtol=1e-10, atol=1e-10)
+                inv_odd = cupy.fft.irfft(rd, n=15)
+                testing.assert_allclose(
+                    inv_odd, xd_np, rtol=1e-10, atol=1e-10)
+
+                x_strided = x1[:, ::2]
+                testing.assert_allclose(
+                    cupy.fft.fft(x_strided, axis=0),
+                    np.fft.fft(cupy.asnumpy(x_strided), axis=0),
+                    rtol=1e-4, atol=1e-5)
+
+                x_f_batch = cupy.asfortranarray(
+                    testing.shaped_random((2, 4, 8), cupy, cupy.complex128))
+                res_fb = cupy.fft.fftn(x_f_batch, axes=(1, 2))
+                assert res_fb.flags.f_contiguous
+                testing.assert_allclose(
+                    res_fb,
+                    np.fft.fftn(cupy.asnumpy(x_f_batch), axes=(1, 2)),
+                    rtol=1e-10, atol=1e-10)
+
+                p_shape1d = fftpack.get_fft_plan(x1, shape=(16,))
+                assert isinstance(p_shape1d, cufft.XtPlanNd)
+                assert p_shape1d.shape == (16,)
+                assert p_shape1d.batch == 4
+        finally:
+            cache.clear()
+
+    @pytest.mark.thread_unsafe(reason='mutates plan cache & monkeypatches')
+    def test_xt_plan_rejects_callbacks(self, monkeypatch):
+        from cupy.cuda import cufft
+        from cupy.fft import _fft as fft_mod
+
+        cache = config.get_plan_cache()
+        cache.clear()
+        try:
+            with use_nvmath_accelerator(False):
+                x1 = testing.shaped_random((16,), cupy, cupy.complex64)
+                x2 = testing.shaped_random((4, 8), cupy, cupy.complex64)
+
+                # Verify standard transforms work normally when a callback
+                # manager is active, while XtPlanNd paths raise
+                # NotImplementedError.
+                if cufft.getVersion() >= 11303:
+                    cb_load = (
+                        '#include <cufftXt.h>\n'
+                        '__device__ cufftComplex cufftJITCallbackLoadComplex('
+                        'void *dataIn, unsigned long long offset, '
+                        'void *callerInfo, void *sharedPtr) {'
+                        '  return ((cufftComplex*)dataIn)[offset]; }\n'
+                        '__device__ cufftJITCallbackLoadC '
+                        'd_loadCallbackPtr = cufftJITCallbackLoadComplex;'
+                    )
+                    with config.set_cufft_callbacks(
+                            cb_load=cb_load,
+                            cb_load_name='cufftJITCallbackLoadComplex',
+                            cb_ver='jit'):
+                        out_ok = cupy.fft.fft(x1)
+                        testing.assert_allclose(
+                            out_ok, np.fft.fft(cupy.asnumpy(x1)),
+                            rtol=1e-4, atol=1e-5)
+                        assert isinstance(
+                            next(iter(cache))[1].plan, cufft.Plan1d)
+
+                        monkeypatch.setattr(
+                            fft_mod, '_use_xt_plan_1d',
+                            lambda n, out_size, batch, devices: True)
+                        monkeypatch.setattr(
+                            fft_mod, '_use_xt_plan_nd',
+                            lambda plan_args: True)
+                        with pytest.raises(
+                                NotImplementedError,
+                                match='cuFFT callbacks are not supported'):
+                            cupy.fft.fft(x1)
+                        with pytest.raises(
+                                NotImplementedError,
+                                match='cuFFT callbacks are not supported'):
+                            cupy.fft.fftn(x2)
+
+                    # Pre-created XtPlanNd passed via plan= or with plan: must
+                    # also be rejected under active callbacks.
+                    from cupyx.scipy import fft as sp_fft
+                    from cupyx.scipy import fftpack
+                    monkeypatch.setattr(
+                        fft_mod, '_use_xt_plan_1d',
+                        lambda n, out_size, batch, devices: True)
+                    monkeypatch.setattr(
+                        fft_mod, '_use_xt_plan_nd',
+                        lambda plan_args: True)
+                    xt_p1 = fftpack.get_fft_plan(x1)
+                    xt_p2 = fftpack.get_fft_plan(x2)
+                    assert isinstance(xt_p1, cufft.XtPlanNd)
+                    assert isinstance(xt_p2, cufft.XtPlanNd)
+                    with config.set_cufft_callbacks(
+                            cb_load=cb_load,
+                            cb_load_name='cufftJITCallbackLoadComplex',
+                            cb_ver='jit'):
+                        with pytest.raises(
+                                NotImplementedError,
+                                match='cuFFT callbacks are not supported'):
+                            with xt_p1:
+                                cupy.fft.fft(x1)
+                        with pytest.raises(
+                                NotImplementedError,
+                                match='cuFFT callbacks are not supported'):
+                            sp_fft.fft(x1, plan=xt_p1)
+                        with pytest.raises(
+                                NotImplementedError,
+                                match='cuFFT callbacks are not supported'):
+                            with xt_p2:
+                                cupy.fft.fftn(x2)
+                        with pytest.raises(
+                                NotImplementedError,
+                                match='cuFFT callbacks are not supported'):
+                            sp_fft.fftn(x2, plan=xt_p2)
+                else:
+                    from cupyx.scipy import fft as sp_fft
+                    from cupyx.scipy import fftpack
+                    monkeypatch.setattr(
+                        fft_mod, '_use_xt_plan_1d',
+                        lambda n, out_size, batch, devices: True)
+                    monkeypatch.setattr(
+                        fft_mod, '_use_xt_plan_nd',
+                        lambda plan_args: True)
+                    xt_p1 = fftpack.get_fft_plan(x1)
+                    xt_p2 = fftpack.get_fft_plan(x2)
+                    monkeypatch.setattr(
+                        config, 'get_current_callback_manager',
+                        lambda: object())
+                    with pytest.raises(
+                            NotImplementedError,
+                            match='cuFFT callbacks are not supported'):
+                        cupy.fft.fft(x1)
+                    with pytest.raises(
+                            NotImplementedError,
+                            match='cuFFT callbacks are not supported'):
+                        cupy.fft.fftn(x2)
+                    with pytest.raises(
+                            NotImplementedError,
+                            match='cuFFT callbacks are not supported'):
+                        with xt_p1:
+                            cupy.fft.fft(x1)
+                    with pytest.raises(
+                            NotImplementedError,
+                            match='cuFFT callbacks are not supported'):
+                        sp_fft.fft(x1, plan=xt_p1)
+                    with pytest.raises(
+                            NotImplementedError,
+                            match='cuFFT callbacks are not supported'):
+                        with xt_p2:
+                            cupy.fft.fftn(x2)
+                    with pytest.raises(
+                            NotImplementedError,
+                            match='cuFFT callbacks are not supported'):
+                        sp_fft.fftn(x2, plan=xt_p2)
+        finally:
+            cache.clear()
+
+
+@pytest.mark.skipif(
+    cupy.cuda.runtime.is_hip, reason='XtPlanNd is not supported on HIP')
+@testing.slow
+class TestLargeFft:
+
+    @staticmethod
+    def _require_vram(required_bytes):
+        pool = cupy.get_default_memory_pool()
+        config.get_plan_cache().clear()
+        pool.free_all_blocks()
+        free_memory, _ = cupy.cuda.Device().mem_info
+        if free_memory < required_bytes:
+            pytest.skip(
+                f'Need {required_bytes // 1024**3} GiB free VRAM, '
+                f'have {free_memory // 1024**3} GiB')
+
+    @pytest.mark.thread_unsafe(reason='does large allocations')
+    def test_large_fft_1d_c2c(self):
+        self._require_vram(58 * 1024 ** 3)
+        pool = cupy.get_default_memory_pool()
+        try:
+            with use_nvmath_accelerator(False):
+                a = cupy.zeros(1 << 31, dtype=cupy.float32)
+                a[1] = 1.0
+                out = cupy.fft.fft(a)
+                assert out.shape == (1 << 31,)
+                assert out.dtype == cupy.complex64
+                assert isinstance(
+                    next(iter(config.get_plan_cache()))[1].plan,
+                    cupy.cuda.cufft.XtPlanNd)
+                assert abs(out[0] - 1.0) < 1e-5
+                assert abs(out[1 << 30] - (-1.0)) < 1e-5
+        finally:
+            config.get_plan_cache().clear()
+            pool.free_all_blocks()
+
+    @pytest.mark.thread_unsafe(reason='does large allocations')
+    def test_large_rfft_irfft_1d(self):
+        self._require_vram(26 * 1024 ** 3)
+        pool = cupy.get_default_memory_pool()
+        try:
+            with use_nvmath_accelerator(False):
+                a = cupy.zeros(1 << 31, dtype=cupy.float32)
+                a[0] = 1.0
+                a[(1 << 31) - 1] = 2.0
+                r = cupy.fft.rfft(a)
+                assert r.shape == ((1 << 30) + 1,)
+                assert isinstance(
+                    next(iter(config.get_plan_cache()))[1].plan,
+                    cupy.cuda.cufft.XtPlanNd)
+                assert abs(r[0] - 3.0) < 1e-4
+                assert abs(r[-1] - (-1.0)) < 1e-4
+                del a
+                pool.free_all_blocks()
+                inv = cupy.fft.irfft(r)
+                assert inv.shape == (1 << 31,)
+                assert abs(inv[0] - 1.0) < 1e-5
+                assert abs(inv[(1 << 31) - 1] - 2.0) < 1e-5
+        finally:
+            config.get_plan_cache().clear()
+            pool.free_all_blocks()
+
+    @pytest.mark.thread_unsafe(reason='does large allocations')
+    def test_large_fft_1d_batched(self):
+        self._require_vram(72 * 1024 ** 3)
+        pool = cupy.get_default_memory_pool()
+        try:
+            with use_nvmath_accelerator(False):
+                a = cupy.zeros((1 << 31, 2), dtype=cupy.complex64)
+                a[(1 << 31) - 1, 0] = 1.0
+                a[(1 << 31) - 1, 1] = 2.0
+                out = cupy.fft.fft(a, axis=-1)
+                assert isinstance(
+                    next(iter(config.get_plan_cache()))[1].plan,
+                    cupy.cuda.cufft.XtPlanNd)
+                testing.assert_allclose(
+                    out[-1], cupy.array([3.0, -1.0], dtype=cupy.complex64),
+                    rtol=1e-5, atol=1e-5)
+        finally:
+            config.get_plan_cache().clear()
+            pool.free_all_blocks()
+
+    @pytest.mark.thread_unsafe(reason='does large allocations')
+    def test_large_fftn_batched(self):
+        self._require_vram(34 * 1024 ** 3)
+        pool = cupy.get_default_memory_pool()
+        try:
+            with use_nvmath_accelerator(False):
+                a = cupy.zeros((2, 2, 1 << 30), dtype=cupy.float32)
+                a[1, 1, 0] = 1.0
+                out = cupy.fft.rfftn(a, axes=(1, 2))
+                assert out.shape == (2, 2, (1 << 29) + 1)
+                assert isinstance(
+                    next(iter(config.get_plan_cache()))[1].plan,
+                    cupy.cuda.cufft.XtPlanNd)
+                assert abs(out[1, 0, 0] - 1.0) < 1e-5
+                assert abs(out[1, 1, 0] - (-1.0)) < 1e-5
+        finally:
+            config.get_plan_cache().clear()
+            pool.free_all_blocks()
+
+    @pytest.mark.thread_unsafe(reason='does large allocations')
+    def test_large_get_fft_plan(self):
+        from cupyx.scipy import fftpack
+
+        self._require_vram(26 * 1024 ** 3)
+        pool = cupy.get_default_memory_pool()
+        try:
+            with use_nvmath_accelerator(False):
+                a = cupy.zeros(1 << 31, dtype=cupy.float32)
+                a[0] = 4.0
+                plan = fftpack.get_fft_plan(a, value_type='R2C')
+                assert isinstance(plan, cupy.cuda.cufft.XtPlanNd)
+                with plan:
+                    r = cupy.fft.rfft(a)
+                assert abs(r[0] - 4.0) < 1e-5
+        finally:
+            config.get_plan_cache().clear()
+            pool.free_all_blocks()

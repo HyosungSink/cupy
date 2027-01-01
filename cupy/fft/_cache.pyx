@@ -110,6 +110,8 @@ cdef class _Node:
             plan_type = 'Plan1d'
         elif cufft is not None and isinstance(self.plan, cufft.PlanNd):
             plan_type = 'PlanNd'
+        elif cufft is not None and isinstance(self.plan, cufft.XtPlanNd):
+            plan_type = 'XtPlanNd'
         elif 'cupy_callback' in plan_type:
             # <class 'cupy_callback.Plan1d'> or PlanNd
             plan_type = plan_type.split('.')[1]

@@ -105,9 +105,20 @@ cdef class XtPlanNd:
         readonly int itype
         readonly int otype
         readonly int etype
+        readonly long long int batch
+        readonly tuple _plan_key
         readonly str order
         readonly int last_axis
         readonly object last_size
 
         # TODO(leofang): support multi-GPU transforms
         readonly list gpus
+
+        _init(self, object shape,
+              object inembed, long long int istride, long long int idist,
+              idtype,
+              object onembed, long long int ostride, long long int odist,
+              odtype,
+              long long int batch, edtype,
+              str order, int last_axis, last_size,
+              intptr_t prealloc_plan)

@@ -820,3 +820,24 @@ class TestNvmathFFTCache:
 
         assert free_count == 1
         assert cache.get_curr_size() == 0
+
+
+@pytest.mark.skipif(runtime.is_hip, reason='not supported by hipFFT')
+@pytest.mark.thread_unsafe(reason='mutates thread plan cache')
+def test_xt_plan_cache_repr(use_native_fft):
+    cache = config.get_plan_cache()
+    cache.clear()
+    try:
+        c64 = cupy.dtype(cupy.complex64)
+        plan = cufft.XtPlanNd(
+            (16,), (16,), 1, 16, c64,
+            (16,), 1, 16, c64,
+            1, c64, order='C', last_axis=-1, last_size=None)
+        key = ('XtPlan1d', 16, 16, cufft.CUFFT_C2C, 1, None,
+               cupy.cuda.get_current_stream())
+        cache[key] = plan
+        info = intercept_stdout(config.show_plan_cache_info)
+        assert 'plan type: XtPlanNd' in info
+        assert f'memory usage: {plan.work_area.mem.size}' in info
+    finally:
+        cache.clear()

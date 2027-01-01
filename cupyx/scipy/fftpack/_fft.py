@@ -3,12 +3,10 @@ from __future__ import annotations
 from numpy import prod
 
 import cupy
-from cupy.cuda import stream
 from cupy.fft import config
 from cupy.fft._fft import (_convert_fft_type, _default_fft_func, _fft,
-                           _get_cufft_plan_nd, _get_fftn_out_size,
-                           _output_dtype)
-from cupy.fft._cache import get_plan_cache
+                           _get_cufft_plan_1d, _get_cufft_plan_nd,
+                           _get_fftn_out_size, _output_dtype)
 
 
 def get_fft_plan(a, shape=None, axes=None, value_type='C2C'):
@@ -34,7 +32,9 @@ def get_fft_plan(a, shape=None, axes=None, value_type='C2C'):
 
     Returns:
         a cuFFT plan for either 1D transform (``cupy.cuda.cufft.Plan1d``) or
-        N-D transform (``cupy.cuda.cufft.PlanNd``).
+        N-D transform (``cupy.cuda.cufft.PlanNd``), or
+        ``cupy.cuda.cufft.XtPlanNd`` on CUDA for large transforms exceeding
+        32-bit cuFFT limits.
 
     .. note::
         The returned plan can not only be passed as one of the arguments of
@@ -59,7 +59,8 @@ def get_fft_plan(a, shape=None, axes=None, value_type='C2C'):
     .. note::
         If this function is called under the context of
         :func:`~cupy.fft.config.set_cufft_callbacks`, the generated plan will
-        have callbacks enabled.
+        have callbacks enabled. Large transforms requiring ``XtPlanNd``
+        (>= 2**31 elements) do not support cuFFT callbacks.
 
     .. note::
         Cached plans are looked up for the current stream; new plans are not
@@ -70,8 +71,6 @@ def get_fft_plan(a, shape=None, axes=None, value_type='C2C'):
         This API is a deviation from SciPy's, is currently experimental, and
         may be changed in the future version.
     """
-    cufft = cupy.cuda.cufft  # lazy import
-
     # check input array
     if a.flags.c_contiguous:
         order = 'C'
@@ -93,7 +92,7 @@ def get_fft_plan(a, shape=None, axes=None, value_type='C2C'):
         n = a.ndim if shape is None else len(shape)
         axes = tuple(i for i in range(-n, 0))
         if n == 1:
-            axis1D = 0
+            axis1D = axes[0]
     else:  # axes is a tuple
         n = len(axes)
         if n == 1:
@@ -139,40 +138,16 @@ def get_fft_plan(a, shape=None, axes=None, value_type='C2C'):
             to_cache=False)
     else:  # 1D transform
         # prepare plan arguments
+        n_in = shape[axis1D]
         if value_type != 'C2R':
-            out_size = shape[axis1D]
+            out_size = n_in
         else:
             out_size = _get_fftn_out_size(
                 shape, transformed_shape, axis1D, value_type)
-        batch = prod(shape) // shape[axis1D]
-        devices = config.devices
-
-        keys = (out_size, fft_type, batch, devices)
-        mgr = config.get_current_callback_manager()
-        if mgr is not None:
-            # to avoid a weird segfault, we generate and cache distinct plans
-            # for every possible (load_aux, store_aux) pairs; the plans are
-            # still generated from the same external Python module
-            load_aux = mgr.cb_load_aux_arr
-            store_aux = mgr.cb_store_aux_arr
-            keys += (mgr.cb_load, mgr.cb_store,
-                     0 if load_aux is None else load_aux.data.ptr,
-                     0 if store_aux is None else store_aux.data.ptr)
-        cache_key = keys + (stream.get_current_stream(),)
-        cache = get_plan_cache()
-        cached_plan = cache.get(cache_key)
-        if cached_plan is not None:
-            plan = cached_plan
-        elif mgr is None:
-            plan = cufft.Plan1d._create(
-                out_size, fft_type, batch, devices=devices)
-        else:  # has callback
-            # TODO(leofang): support multi-GPU callback (devices is ignored)
-            if devices:
-                raise NotImplementedError('multi-GPU cuFFT callbacks are not '
-                                          'yet supported')
-            plan = mgr.create_plan(('Plan1d', keys[:-3]))
-            mgr.set_callbacks(plan)
+        batch = prod(shape) // n_in
+        plan = _get_cufft_plan_1d(
+            n_in, out_size, fft_type, batch,
+            devices=config.devices, to_cache=False)
 
     return plan
 

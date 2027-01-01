@@ -261,3 +261,34 @@ class TestXtPlanNd(unittest.TestCase):
         # We shouldn't expect getting high accuracy, as both computations have
         # precision losses...
         testing.assert_allclose(out/length, out_cp, rtol=1E-1, atol=1E-1)
+
+    def test_check_output_array(self):
+        c64 = cupy.dtype(cupy.complex64)
+        f32 = cupy.dtype(cupy.float32)
+        shape = (2, 8)
+        a = cupy.empty(shape, dtype=f32)
+        plan = cufft.XtPlanNd(
+            (8,), (8,), 1, 8, f32,
+            (5,), 1, 5, c64,
+            2, c64, order='C', last_axis=-1, last_size=5)
+        out_ok = cupy.empty((2, 5), dtype=c64)
+        plan.check_output_array(a, out_ok)
+        with pytest.raises(ValueError, match='shape'):
+            plan.check_output_array(a, cupy.empty((2, 8), dtype=c64))
+        with pytest.raises(ValueError, match='dtype'):
+            plan.check_output_array(a, cupy.empty((2, 5), dtype=f32))
+        with pytest.raises(ValueError, match='contiguity'):
+            plan.check_output_array(
+                a, cupy.empty((2, 5), dtype=c64, order='F'))
+
+        # Symmetric C->F parity with PlanNd: check_output_array compares a vs
+        # out contiguity flags rather than stale plan.order.
+        xc = cupy.empty((4, 4), dtype=c64, order='C')
+        xf = cupy.empty((4, 4), dtype=c64, order='F')
+        plan_sym = cufft.XtPlanNd(
+            (4, 4), (4, 4), 1, 1, c64,
+            (4, 4), 1, 1, c64,
+            1, c64, order='C', last_axis=-1, last_size=None)
+        plan_sym.check_output_array(xf, xf)
+        with pytest.raises(ValueError, match='contiguity'):
+            plan_sym.check_output_array(xf, xc)
