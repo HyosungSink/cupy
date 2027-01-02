@@ -1,13 +1,13 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import Any, TYPE_CHECKING
 from collections.abc import Mapping, Sequence
 
 import numpy
 import numpy.typing as npt
 
 import cupy
-from cupy._core._scalar import get_typename
+from cupy._core import _scalar
 
 if TYPE_CHECKING:
     from cupyx.jit._internal_types import Data
@@ -18,6 +18,9 @@ class TypeBase:
 
     def __str__(self) -> str:
         raise NotImplementedError
+
+    def _add_type_decls(self, type_decls: set[Any]) -> None:
+        pass
 
     def declvar(self, x: str, init: Data | None) -> str:
         if init is None:
@@ -51,12 +54,17 @@ class Scalar(TypeBase):
     def __init__(self, dtype: npt.DTypeLike) -> None:
         self.dtype = numpy.dtype(dtype)
 
-    def __str__(self) -> str:
-        dtype = self.dtype
-        if dtype == numpy.float16:
+    def _get_cuda_dtype(self) -> numpy.dtype:
+        if self.dtype == numpy.float16:
             # For the performance
-            dtype = numpy.dtype('float32')
-        return get_typename(dtype)
+            return numpy.dtype('float32')
+        return self.dtype
+
+    def __str__(self) -> str:
+        return _scalar.get_typename(self._get_cuda_dtype())
+
+    def _add_type_decls(self, type_decls: set[Any]) -> None:
+        _scalar.get_typename(self._get_cuda_dtype(), type_decls)
 
     def __eq__(self, other: object) -> bool:
         assert isinstance(other, TypeBase)
@@ -85,6 +93,9 @@ class ArrayBase(TypeBase):
         assert isinstance(child_type, TypeBase)
         self.child_type = child_type
         self._ndim = ndim
+
+    def _add_type_decls(self, type_decls: set[Any]) -> None:
+        self.child_type._add_type_decls(type_decls)
 
 
 class PointerBase(ArrayBase):
@@ -184,11 +195,14 @@ class CArray(ArrayBase):
             CArrayIterator(instance.ctype))  # type: ignore
 
     def __str__(self) -> str:
-        ctype = get_typename(self.dtype)
+        ctype = _scalar.get_typename(self.dtype)
         ndim = self._ndim
         c_contiguous = get_cuda_code_from_constant(self._c_contiguous, bool_)
         index_32_bits = get_cuda_code_from_constant(self._index_32_bits, bool_)
         return f'CArray<{ctype}, {ndim}, {c_contiguous}, {index_32_bits}>'
+
+    def _add_type_decls(self, type_decls: set[Any]) -> None:
+        _scalar.get_typename(self.dtype, type_decls)
 
     def __eq__(self, other: object) -> bool:
         return str(self) == str(other)
@@ -205,6 +219,9 @@ class CArrayIterator(PointerBase):
 
     def __str__(self) -> str:
         return f'{str(self._carray_type)}::iterator'
+
+    def _add_type_decls(self, type_decls: set[Any]) -> None:
+        self._carray_type._add_type_decls(type_decls)
 
     def __eq__(self, other: object) -> bool:
         assert isinstance(other, TypeBase)
@@ -269,6 +286,10 @@ class Tuple(TypeBase):
         else:
             return f'STD::tuple<{types}>'
 
+    def _add_type_decls(self, type_decls: set[Any]) -> None:
+        for t in self.types:
+            t._add_type_decls(type_decls)
+
     def __eq__(self, other: object) -> bool:
         assert isinstance(other, TypeBase)
         return isinstance(other, Tuple) and self.types == other.types
@@ -326,6 +347,8 @@ def get_cuda_code_from_constant(
     ctype: Scalar,
 ) -> str:
     dtype = ctype.dtype
+    if dtype.name == 'bfloat16':
+        return _scalar._get_cuda_scalar_repr(x, dtype)
     ctype_str = str(ctype)
     if dtype.kind == 'c':
         child_ctype = Scalar(dtype.char.lower())

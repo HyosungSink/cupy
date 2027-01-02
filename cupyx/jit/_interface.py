@@ -7,10 +7,6 @@ import numpy
 
 import cupy
 from cupy._core import core
-from cupy.cuda.compiler import _get_arch
-from cupy.cuda.compiler import _get_nvrtc_version
-from cupy.cuda.compiler import _jitify_prep
-from cupy.cuda.compiler import _NVRTCProgram
 from cupyx.jit import _compile
 from cupyx.jit import _cuda_typerules
 from cupyx.jit import _cuda_types
@@ -168,35 +164,21 @@ class _JitRawKernel:
                 )
                 self._cached_codes[in_types] = result
 
-            options = (
-                '-DCUPY_JIT_MODE', '--std=c++17', '-dlto',
-                f'-arch=compute_{_get_arch()}')
             backend = result.backend
             if backend != 'nvrtc':
                 raise RuntimeError(
                     'the generated device code is currently not compilable '
                     'using NVRTC')
 
-            cu_path = 'jit_device'  # TODO: does this matter?
-            source = result.code
-            jitify = result.jitify
-            if jitify:
-                options, headers, include_names = _jitify_prep(
-                    source, options, cu_path)
-            else:
-                headers = include_names = ()
-                major_version, minor_version = _get_nvrtc_version()
-                # TODO(leofang): this is from cupy/cuda/compiler.py, check if
-                # this statement is still valid now that we fix the CCCL issues
-                if major_version >= 12:
-                    # Starting with CUDA 12.0, even without using jitify, some
-                    # tests cause an error if the following option is not
-                    # included.
-                    options += ('--device-as-default-execution-space',)
-            program = _NVRTCProgram(
-                source, cu_path, headers, include_names, method='lto')
+            options = result.options
+            if result.jitify:
+                options += ('-DCUPY_USE_JITIFY',)
             # TODO(leofang): support log_stream
-            lto_ir, _ = program.compile(options)
+            lto_ir = core.compile_to_ltoir(
+                source=result.code,
+                options=options,
+                prepend_cupy_headers=True,
+            )
             self._cache[(in_types, device_id, 'lto')] = lto_ir
 
         return lto_ir

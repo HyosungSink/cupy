@@ -103,3 +103,23 @@ class TestDeviceFunction(unittest.TestCase):
         x = cupy.array([0, 0])
         f((1,), (1,), (x,))
         testing.assert_array_equal(x, [1, 1])
+
+    @pytest.mark.skipif(
+        cupy.cuda.runtime.is_hip, reason='get_lto_ir requires NVRTC'
+    )
+    def test_get_lto_ir(self):
+        @jit.rawkernel(device=True)
+        def int_fdiv_pair(x, y):
+            return x // y, x + y
+
+        @jit.rawkernel(device=True)
+        def f16_load_inf(x, i):
+            return x[i] + numpy.float32(numpy.inf)
+
+        ir_int = int_fdiv_pair.get_lto_ir((numpy.int32(5), numpy.int32(2)))
+        assert isinstance(ir_int, bytes) and len(ir_int) > 0
+
+        ir_f16 = f16_load_inf.get_lto_ir(
+            (cupy.empty(4, dtype=numpy.float16), numpy.int32(0))
+        )
+        assert isinstance(ir_f16, bytes) and len(ir_f16) > 0

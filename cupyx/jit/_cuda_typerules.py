@@ -14,6 +14,7 @@ from cupy._math import arithmetic
 from cupy._logic import comparison
 from cupy._binary import elementwise
 from cupy import _core
+from cupy import _util
 
 from cupyx.jit import _cuda_types
 
@@ -29,7 +30,7 @@ _numpy_scalar_invert = _core.create_ufunc(
 _numpy_scalar_logical_not = _core.create_ufunc(
     'numpy_scalar_logical_not',
     ('?->?', 'b->?', 'B->?', 'h->?', 'H->?', 'i->?', 'I->?', 'l->?', 'L->?',
-     'q->?', 'Q->?', 'e->?', 'f->?', 'd->?',
+     'q->?', 'Q->?', 'e->?', *_util.bf16_loop(1, '?'), 'f->?', 'd->?',
      ('F->?', 'out0 = !in0.real() && !in0.imag()'),
      ('D->?', 'out0 = !in0.real() && !in0.imag()')),
     'out0 = !in0',
@@ -140,10 +141,23 @@ def get_ctype_from_scalar(mode: str, x: Any) -> _cuda_types.Scalar:
 _typechars = '?bBhHiIlLqQefdFD'
 
 
-def _cuda_can_cast(from_dtype: npt.DTypeLike, to_dtype: npt.DTypeLike) -> bool:
+def _cuda_can_cast(
+        from_dtype: npt.DTypeLike, to_dtype: npt.DTypeLike) -> bool:
     from_dtype = numpy.dtype(from_dtype)
     to_dtype = numpy.dtype(to_dtype)
-    return _typechars.find(from_dtype.char) <= _typechars.find(to_dtype.char)
+    if from_dtype == to_dtype:
+        return True
+    if _util.BF16 is not None:
+        bf16 = numpy.dtype(_util.BF16)
+        if from_dtype == bf16:
+            return to_dtype.char in 'fdFD'
+        if to_dtype == bf16:
+            return from_dtype.char in '?bBhHiIlLqQ'
+    from_idx = _typechars.find(from_dtype.char)
+    to_idx = _typechars.find(to_dtype.char)
+    if from_idx == -1 or to_idx == -1:
+        return False
+    return from_idx <= to_idx
 
 
 def guess_routine(

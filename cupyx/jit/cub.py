@@ -52,8 +52,14 @@ class _TempStorageType(_cuda_types.TypeBase):
     def __str__(self) -> str:
         return f'typename {self.parent_type}::TempStorage'
 
+    def _add_type_decls(self, type_decls) -> None:
+        self.parent_type._add_type_decls(type_decls)
+
 
 class _CubReduceBaseType(_cuda_types.TypeBase):
+
+    def _add_type_decls(self, type_decls) -> None:
+        self.T._add_type_decls(type_decls)
 
     def _instantiate(self, env, temp_storage) -> _internal_types.Data:
         _include_cub(env)
