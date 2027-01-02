@@ -54,6 +54,7 @@ class Data(Expr):
                     f'STD::make_tuple({elts_code})',
                     _cuda_types.Tuple([x.ctype for x in elts]))
             ctype = _cuda_typerules.get_ctype_from_scalar(env.mode, x.obj)
+            ctype._add_type_decls(env.generated.type_decls)
             code = _cuda_types.get_cuda_code_from_constant(x.obj, ctype)
             return Data(code, ctype)
         raise TypeError(f"'{x}' cannot be interpreted as a cuda object.")

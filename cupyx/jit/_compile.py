@@ -15,8 +15,10 @@ import numpy
 
 from cupy.exceptions import ComplexWarning
 from cupy_backends.cuda.api import runtime
+from cupy import _util
 from cupy._core._codeblock import CodeBlock, _CodeType
 from cupy._core import _kernel
+from cupy._core import _scalar
 from cupy._core._dtype import _raise_if_invalid_cast
 from cupyx import jit
 from cupyx.jit import _cuda_types
@@ -30,7 +32,9 @@ from cupyx.jit import _interface
 
 _is_debug_mode = False
 
-_typeclasses = (bool, numpy.bool_, numbers.Number)
+_typeclasses: tuple[type, ...] = (bool, numpy.bool_, numbers.Number)
+if _util.BF16 is not None:
+    _typeclasses += (_util.BF16,)
 
 if (3, 8) <= sys.version_info:
     from typing import Literal
@@ -157,6 +161,8 @@ class Generated:
     def __init__(self) -> None:
         # list of str
         self.codes: list[str] = []
+        # set of type declarations collected via get_typename()
+        self.type_decls: set[Any] = set()
         # (function, in_types) => (function_name, return_type) or None
         self.device_function: \
             dict[tuple[Any, tuple[_cuda_types.TypeBase, ...]],
@@ -203,10 +209,10 @@ def transpile(func, attributes, mode, in_types, ret_type):
     name, return_type = _transpile_func_obj(
         func, attributes, mode, in_types, ret_type, generated)
     func_name, _ = generated.device_function[(func, in_types)]
-    code = '\n'.join(generated.codes)
-    # TODO(seberg): We should include this based on `get_typename()`
-    # (That is also necessary for bfloat16 support.)
-    code = '#include "cupy/float16.cuh"\n' + code
+    code = (
+        _scalar.format_type_decls(generated.type_decls)
+        + '\n'.join(generated.codes)
+    )
     backend = generated.backend
     options = generated.options
     jitify = generated.jitify
@@ -378,11 +384,16 @@ def _transpile_function_internal(
     params = dict([(x, Data(x, t)) for x, t in zip(args, in_types)])
     env = Environment(mode, consts, params, ret_type, generated)
     body = _transpile_stmts(func.body, True, env)
+    for t in in_types:
+        t._add_type_decls(generated.type_decls)
+    for v in env.decls.values():
+        v.ctype._add_type_decls(generated.type_decls)
     params_s = ', '.join([t.declvar(x, None) for x, t in zip(args, in_types)])
     local_vars = [v.ctype.declvar(n, None) + ';' for n, v in env.decls.items()]
 
     if env.ret_type is None:
         env.ret_type = _cuda_types.void
+    env.ret_type._add_type_decls(generated.type_decls)
 
     head = f'{attributes} {env.ret_type} {name}({params_s})'
     code = CodeBlock(head, local_vars + body)
@@ -475,11 +486,14 @@ def _call_ufunc(
 
         env.generated.add_code(ufunc._preamble)
 
+        out_type._add_type_decls(env.generated.type_decls)
         if can_use_inline_expansion:
             # Code pass for readable generated code
             for i, x in enumerate(in_params):
                 expr = expr.replace(f'in{i}', x.code)
             expr = '(' + expr.replace('out0_type', str(out_type)) + ')'
+            if out_type.dtype.name == 'bfloat16':
+                expr = f'{out_type}{expr}'
         else:
             template_typenames = ', '.join([
                 f'typename in{i}_type' for i in range(ufunc.nin)])
@@ -685,9 +699,10 @@ def _transpile_expr(expr: ast.expr, env: Environment) -> _internal_types.Expr:
     res = _transpile_expr_internal(expr, env)
 
     if isinstance(res, Constant) and isinstance(res.obj, _internal_types.Expr):
-        return res.obj
-    else:
-        return res
+        res = res.obj
+    if isinstance(res, Data):
+        res.ctype._add_type_decls(env.generated.type_decls)
+    return res
 
 
 def _transpile_expr_internal(
@@ -1004,6 +1019,7 @@ def _astype_scalar(
     to_t = ctype.dtype
     if from_t == to_t:
         return x
+    ctype._add_type_decls(env.generated.type_decls)
     # Uses casting rules for scalar values.
     # TODO(seberg): NEP 50/NumPy 2.0 hopefully makes `from_t.type(0)`
     #               unnecessary allowing to use `_raise_if_invalid_cast()`.
